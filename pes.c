@@ -35,23 +35,21 @@ void cmd_init(void) {
 }
 
 // Usage: pes add <file>...
-void cmd_add(int argc, char *argv[]) {
-    if (argc < 3) {
-        fprintf(stderr, "Usage: pes add <file>...\n");
-        return;
-    }
-
+int cmd_add(int argc, char **argv) {
     Index index;
+
     if (index_load(&index) != 0) {
-        fprintf(stderr, "error: failed to load index\n");
-        return;
+        return -1;
     }
 
+    // 🔥 SKIP "pes" and "add"
     for (int i = 2; i < argc; i++) {
         if (index_add(&index, argv[i]) != 0) {
-            fprintf(stderr, "error: failed to add '%s'\n", argv[i]);
+            return -1;
         }
     }
+
+    return 0;
 }
 
 // Usage: pes status
