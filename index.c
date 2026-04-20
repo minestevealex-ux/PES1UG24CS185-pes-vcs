@@ -8,7 +8,7 @@
 #include <unistd.h>
 #include <dirent.h>
 
-// needed because no object.h exists a
+// needed because no object.h exists aa
 int object_write(ObjectType type, const void *data, size_t len, ObjectID *id_out);
 
 // ─── PROVIDED ─────────────────────────────────────────
