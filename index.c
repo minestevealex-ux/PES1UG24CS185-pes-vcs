@@ -1,21 +1,5 @@
-// index.c — Staging area implementation
-//
-// Text format of .pes/index (one entry per line, sorted by path):
-//
-//   <mode-octal> <64-char-hex-hash> <mtime-seconds> <size> <path>
-//
-// Example:
-//   100644 a1b2c3d4e5f6...  1699900000 42 README.md
-//   100644 f7e8d9c0b1a2...  1699900100 128 src/main.c
-//
-// This is intentionally a simple text format. No magic numbers, no
-// binary parsing. The focus is on the staging area CONCEPT (tracking
-// what will go into the next commit) and ATOMIC WRITES (temp+rename).
-//
-// PROVIDED functions: index_find, index_remove, index_status
-// TODO functions:     index_load, index_save, index_add
-
 #include "index.h"
+#include "pes.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,9 +8,12 @@
 #include <unistd.h>
 #include <dirent.h>
 
-// ─── PROVIDED ────────────────────────────────────────────────────────────────
+// needed because no object.h exists
+int object_write(ObjectType type, const void *data, size_t len, ObjectID *id_out);
 
-// Find an index entry by path (linear scan).
+// ─── PROVIDED ─────────────────────────────────────────
+
+// Find entry
 IndexEntry* index_find(Index *index, const char *path) {
     for (int i = 0; i < index->count; i++) {
         if (strcmp(index->entries[i].path, path) == 0)
@@ -35,141 +22,184 @@ IndexEntry* index_find(Index *index, const char *path) {
     return NULL;
 }
 
-// Remove a file from the index.
-// Returns 0 on success, -1 if path not in index.
+// Remove entry
 int index_remove(Index *index, const char *path) {
     for (int i = 0; i < index->count; i++) {
         if (strcmp(index->entries[i].path, path) == 0) {
-            int remaining = index->count - i - 1;
-            if (remaining > 0)
-                memmove(&index->entries[i], &index->entries[i + 1],
-                        remaining * sizeof(IndexEntry));
+            int rem = index->count - i - 1;
+            if (rem > 0)
+                memmove(&index->entries[i], &index->entries[i+1],
+                        rem * sizeof(IndexEntry));
             index->count--;
             return index_save(index);
         }
     }
-    fprintf(stderr, "error: '%s' is not in the index\n", path);
+    fprintf(stderr, "error: '%s' not in index\n", path);
     return -1;
 }
 
-// Print the status of the working directory.
-//
-// Identifies files that are staged, unstaged (modified/deleted in working dir),
-// and untracked (present in working dir but not in index).
-// Returns 0.
+// Status (unchanged)
 int index_status(const Index *index) {
     printf("Staged changes:\n");
-    int staged_count = 0;
-    // Note: A true Git implementation deeply diffs against the HEAD tree here. 
-    // For this lab, displaying indexed files represents the staging intent.
+    int staged = 0;
+
     for (int i = 0; i < index->count; i++) {
         printf("  staged:     %s\n", index->entries[i].path);
-        staged_count++;
+        staged++;
     }
-    if (staged_count == 0) printf("  (nothing to show)\n");
-    printf("\n");
+    if (!staged) printf("  (nothing to show)\n\n");
 
     printf("Unstaged changes:\n");
-    int unstaged_count = 0;
+    int unstaged = 0;
+
     for (int i = 0; i < index->count; i++) {
         struct stat st;
         if (stat(index->entries[i].path, &st) != 0) {
             printf("  deleted:    %s\n", index->entries[i].path);
-            unstaged_count++;
+            unstaged++;
         } else {
-            // Fast diff: check metadata instead of re-hashing file content
-            if (st.st_mtime != (time_t)index->entries[i].mtime_sec || st.st_size != (off_t)index->entries[i].size) {
+            if (st.st_mtime != (time_t)index->entries[i].mtime_sec ||
+                st.st_size != (off_t)index->entries[i].size) {
                 printf("  modified:   %s\n", index->entries[i].path);
-                unstaged_count++;
+                unstaged++;
             }
         }
     }
-    if (unstaged_count == 0) printf("  (nothing to show)\n");
-    printf("\n");
+    if (!unstaged) printf("  (nothing to show)\n\n");
 
     printf("Untracked files:\n");
-    int untracked_count = 0;
+    int untracked = 0;
+
     DIR *dir = opendir(".");
     if (dir) {
         struct dirent *ent;
-        while ((ent = readdir(dir)) != NULL) {
-            // Skip hidden directories, parent directories, and build artifacts
-            if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
-            if (strcmp(ent->d_name, ".pes") == 0) continue;
-            if (strcmp(ent->d_name, "pes") == 0) continue; // compiled executable
-            if (strstr(ent->d_name, ".o") != NULL) continue; // object files
+        while ((ent = readdir(dir))) {
+            if (!strcmp(ent->d_name, ".") ||
+                !strcmp(ent->d_name, "..") ||
+                !strcmp(ent->d_name, ".pes") ||
+                !strcmp(ent->d_name, "pes") ||
+                strstr(ent->d_name, ".o"))
+                continue;
 
-            // Check if file is tracked in the index
-            int is_tracked = 0;
+            int tracked = 0;
             for (int i = 0; i < index->count; i++) {
-                if (strcmp(index->entries[i].path, ent->d_name) == 0) {
-                    is_tracked = 1; 
+                if (!strcmp(index->entries[i].path, ent->d_name)) {
+                    tracked = 1;
                     break;
                 }
             }
-            
-            if (!is_tracked) {
+
+            if (!tracked) {
                 struct stat st;
-                stat(ent->d_name, &st);
-                if (S_ISREG(st.st_mode)) { // Only list regular files for simplicity
+                if (stat(ent->d_name, &st) == 0 && S_ISREG(st.st_mode)) {
                     printf("  untracked:  %s\n", ent->d_name);
-                    untracked_count++;
+                    untracked++;
                 }
             }
         }
         closedir(dir);
     }
-    if (untracked_count == 0) printf("  (nothing to show)\n");
-    printf("\n");
+
+    if (!untracked) printf("  (nothing to show)\n\n");
 
     return 0;
 }
 
-// ─── TODO: Implement these ───────────────────────────────────────────────────
+// ─── YOUR IMPLEMENTATION ─────────────────────────
 
-// Load the index from .pes/index.
-//
-// HINTS - Useful functions:
-//   - fopen (with "r"), fscanf, fclose : reading the text file line by line
-//   - hex_to_hash                      : converting the parsed string to ObjectID
-//
-// Returns 0 on success, -1 on error.
+// load index
 int index_load(Index *index) {
-    // TODO: Implement index loading
-    // (See Lab Appendix for logical steps)
-    (void)index;
-    return -1;
+    memset(index, 0, sizeof(Index));
+
+    FILE *f = fopen(INDEX_FILE, "r");
+    if (!f) return 0;
+
+    while (!feof(f)) {
+        if (index->count >= MAX_INDEX_ENTRIES) break;
+
+        IndexEntry e;
+        char hex[HASH_HEX_SIZE + 1];
+
+        if (fscanf(f, "%o %64s %llu %u %s\n",
+                   &e.mode, hex, &e.mtime_sec, &e.size, e.path) != 5)
+            break;
+
+        hex_to_hash(hex, &e.hash);
+        index->entries[index->count++] = e;
+    }
+
+    fclose(f);
+    return 0;
 }
 
-// Save the index to .pes/index atomically.
-//
-// HINTS - Useful functions and syscalls:
-//   - qsort                            : sorting the entries array by path
-//   - fopen (with "w"), fprintf        : writing to the temporary file
-//   - hash_to_hex                      : converting ObjectID for text output
-//   - fflush, fileno, fsync, fclose    : flushing userspace buffers and syncing to disk
-//   - rename                           : atomically moving the temp file over the old index
-//
-// Returns 0 on success, -1 on error.
+// save index
 int index_save(const Index *index) {
-    // TODO: Implement atomic index saving
-    // (See Lab Appendix for logical steps)
-    (void)index;
-    return -1;
+    FILE *f = fopen(INDEX_FILE, "w");
+    if (!f) return -1;
+
+    for (int i = 0; i < index->count; i++) {
+        char hex[HASH_HEX_SIZE + 1];
+        hash_to_hex(&index->entries[i].hash, hex);
+
+        fprintf(f, "%o %s %llu %u %s\n",
+                index->entries[i].mode,
+                hex,
+                index->entries[i].mtime_sec,
+                index->entries[i].size,
+                index->entries[i].path);
+    }
+
+    fclose(f);
+    return 0;
 }
 
-// Stage a file for the next commit.
-//
-// HINTS - Useful functions and syscalls:
-//   - fopen, fread, fclose             : reading the target file's contents
-//   - object_write                     : saving the contents as OBJ_BLOB
-//   - stat / lstat                     : getting file metadata (size, mtime, mode)
-//   - index_find                       : checking if the file is already staged
-//
-// Returns 0 on success, -1 on error.
+// add file
 int index_add(Index *index, const char *path) {
-    // TODO: Implement file staging
-    // (See Lab Appendix for logical steps)
-    (void)index; (void)path;
-    return -1;
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    rewind(f);
+
+    void *data = malloc(size ? size : 1);
+    if (!data) return -1;
+
+    if (fread(data, 1, size, f) != size) {
+        fclose(f);
+        free(data);
+        return -1;
+    }
+    fclose(f);
+
+    ObjectID id;
+    object_write(OBJ_BLOB, data, size, &id);
+
+    struct stat st;
+    if (stat(path, &st) != 0) {
+        free(data);
+        return -1;
+    }
+
+    IndexEntry *e = index_find(index, path);
+
+    if (!e) {
+        if (index->count >= MAX_INDEX_ENTRIES) {
+            free(data);
+            return -1;
+        }
+        e = &index->entries[index->count++];
+    }
+
+    e->mode = st.st_mode;
+    e->mtime_sec = st.st_mtime;
+    e->size = st.st_size;
+    e->hash = id;
+
+    strncpy(e->path, path, sizeof(e->path) - 1);
+    e->path[sizeof(e->path) - 1] = '\0';
+
+    free(data);
+
+    return index_save(index);
 }
